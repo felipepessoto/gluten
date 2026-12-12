@@ -1,0 +1,81 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: SF1 transfer probe
+on:
+  push:
+    branches: [sf1-transfer-probe]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  produce:
+    if: github.repository == 'felipepessoto/gluten'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - &runtime
+        name: Restore existing integration runtime
+        uses: actions/download-artifact@v8
+        with:
+          name: sf30-gluten-it-spark-3.5
+          run-id: 48910057007
+          github-token: ${{ github.token }}
+          path: tools/gluten-it/package/target/lib/
+      - &java
+        name: Setup Java 8
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openjdk-8-jdk
+          echo "JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64" >> "$GITHUB_ENV"
+      - name: Generate SF1 without a Maven rebuild
+        working-directory: tools/gluten-it
+        run: |
+          GLUTEN_IT_JVM_ARGS=-Xmx6G sbin/gluten-it.sh data-gen-only \
+            --local --preset=vanilla --benchmark-type=ds -s=1.0 --threads=16
+          test -f /tmp/tpcds-generated-1.0-parquet-non_partitioned.completed
+          du -sb /tmp/tpcds-generated-1.0-parquet-non_partitioned
+      - name: Upload SF1
+        uses: actions/upload-artifact@v7
+        with:
+          name: sf1-probe
+          path: |
+            /tmp/tpcds-generated-1.0-parquet-non_partitioned
+            /tmp/tpcds-generated-1.0-parquet-non_partitioned.completed
+          include-hidden-files: true
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+  restore:
+    needs: produce
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - *runtime
+      - *java
+      - name: Restore SF1 on a fresh runner
+        uses: actions/download-artifact@v8
+        with:
+          name: sf1-probe
+          path: /tmp
+      - name: Verify marker, reuse and query
+        working-directory: tools/gluten-it
+        run: |
+          test -f /tmp/tpcds-generated-1.0-parquet-non_partitioned.completed
+          GLUTEN_IT_JVM_ARGS=-Xmx6G sbin/gluten-it.sh queries-compare \
+            --local --preset=vanilla --benchmark-type=ds -s=1.0 --threads=16 \
+            --queries=q1 --iterations=1 | tee "$RUNNER_TEMP/reuse.log"
+          grep -F 'Test data already generated at /tmp/tpcds-generated-1.0-parquet-non_partitioned. Skipping.' "$RUNNER_TEMP/reuse.log"
+          ! grep -F 'Generating test data to' "$RUNNER_TEMP/reuse.log"

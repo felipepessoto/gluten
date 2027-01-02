@@ -21,15 +21,16 @@ import org.apache.gluten.columnarbatch.ColumnarBatches
 import org.apache.gluten.datasource.{VeloxDataSourceJniWrapper, VeloxDataSourceUtil}
 import org.apache.gluten.exception.GlutenException
 import org.apache.gluten.execution.BatchCarrierRow
-import org.apache.gluten.execution.datasource.GlutenRowSplitter
+import org.apache.gluten.execution.datasource.{GlutenFormatFactory, GlutenRowSplitter}
 import org.apache.gluten.memory.arrow.alloc.ArrowBufferAllocators
 import org.apache.gluten.runtime.Runtimes
 import org.apache.gluten.utils.ArrowAbiUtil
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.execution.datasources._
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DoubleType, FloatType, StructType}
 import org.apache.spark.sql.utils.SparkSchemaUtil
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
@@ -104,7 +105,27 @@ trait VeloxFormatWriterInjects extends GlutenFormatWriterInjectsBase {
   }
 }
 
-class VeloxRowSplitter extends GlutenRowSplitter {
+object VeloxRowSplitter {
+  private val ordered = new VeloxRowSplitter(preservePartitionRuns = true)
+
+  private[sql] def forPartitionedWrite(
+      partitionColumns: Seq[Attribute],
+      presorted: Boolean): GlutenRowSplitter = {
+    // Only preserve runs from the input. A writer-added sort can interleave signed zeros and
+    // NaN payloads that tie in SQL ordering, creating a small file for every switch.
+    if (
+      presorted && partitionColumns.exists(c => c.dataType == FloatType || c.dataType == DoubleType)
+    ) {
+      ordered
+    } else {
+      GlutenFormatFactory.rowSplitter
+    }
+  }
+}
+
+class VeloxRowSplitter private (preservePartitionRuns: Boolean) extends GlutenRowSplitter {
+  def this() = this(false)
+
   def splitBlockByPartitionAndBucket(
       batch: ColumnarBatch,
       partitionColIndice: Array[Int],
@@ -120,6 +141,7 @@ class VeloxRowSplitter extends GlutenRowSplitter {
           handler,
           partitionColIndice,
           hasBucket,
-          reservePartitionColumns))
+          reservePartitionColumns,
+          preservePartitionRuns))
   }
 }

@@ -18,6 +18,7 @@
 #include "utils/VeloxWriterUtils.h"
 
 #include <boost/algorithm/string.hpp>
+#include <folly/container/F14Map.h>
 #include <algorithm>
 #include <numeric>
 #include <type_traits>
@@ -32,6 +33,7 @@
 #include "velox/connectors/hive/PartitionIdGenerator.h"
 #include "velox/exec/VectorHasher.h"
 #include "velox/type/Type.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/VectorMap.h"
 
 namespace gluten {
@@ -59,6 +61,38 @@ auto makePartitionIdGenerator(const RowVectorPtr& keys) {
     return Generator(keys->rowType(), std::move(channels), keys->size(), keys->pool());
   }
 }
+
+int32_t computeVarcharPartitionIds(const BaseVector& column, raw_vector<uint64_t>& partitionIds) {
+  const DecodedVector values(column);
+  // The input owns the string buffers for the lifetime of this batch-local map.
+  folly::F14FastMap<StringView, int32_t> ids;
+  int32_t numPartitions = 0;
+  int32_t nullId = -1;
+  int32_t lastId = -1;
+  StringView lastValue;
+  for (vector_size_t row = 0; row < partitionIds.size(); ++row) {
+    if (values.isNullAt(row)) {
+      if (nullId == -1) {
+        nullId = numPartitions++;
+      }
+      partitionIds[row] = nullId;
+      continue;
+    }
+
+    // Delta normally sorts by the partition key, but a run can repeat later in the batch.
+    const auto value = values.valueAt<StringView>(row);
+    if (lastId == -1 || value != lastValue) {
+      const auto [it, inserted] = ids.try_emplace(value, numPartitions);
+      if (inserted) {
+        ++numPartitions;
+      }
+      lastValue = value;
+      lastId = it->second;
+    }
+    partitionIds[row] = lastId;
+  }
+  return numPartitions;
+}
 } // namespace
 
 int32_t computePartitionIds(const RowVectorPtr& keys, raw_vector<uint64_t>& partitionIds) {
@@ -69,9 +103,10 @@ int32_t computePartitionIds(const RowVectorPtr& keys, raw_vector<uint64_t>& part
   // With Hive's 50% reserve and one null ID, 65,536 rows need at most 17 bits per integer-backed key.
   // Three keys fit in 64 bits, but four can overflow. Hive reads child nulls, not row-level nulls.
   // Strings can exceed VectorHasher's separate storage limit for distinct values even when their IDs fit.
-  if (columns.size() <= 3 && keys->size() > 0 && keys->size() <= kMaxPartitions && !keys->mayHaveNulls() &&
-      std::all_of(
-          columns.begin(), columns.end(), [](const auto& column) { return column->type()->isIntegralKind(); })) {
+  const bool canUseFastPath = keys->size() > 0 && keys->size() <= kMaxPartitions && !keys->mayHaveNulls();
+  if (canUseFastPath && columns.size() <= 3 && std::all_of(columns.begin(), columns.end(), [](const auto& column) {
+        return column->type()->isIntegralKind();
+      })) {
     auto generator = makePartitionIdGenerator(keys);
     generator.run(keys, partitionIds);
     return generator.numPartitions();
@@ -85,9 +120,13 @@ int32_t computePartitionIds(const RowVectorPtr& keys, raw_vector<uint64_t>& part
         exec::VectorHasher(type, i).typeSupportsValueIds(), "Unsupported partition type: {}.", type->toString());
   }
 
+  partitionIds.resize(keys->size());
+  if (canUseFastPath && columns.size() == 1 && columns.front()->type() == VARCHAR()) {
+    return computeVarcharPartitionIds(*columns.front(), partitionIds);
+  }
+
   // Index only observed tuples. Velox's null-safe equality resolves hash collisions.
   VectorValueSet distinctKeys;
-  partitionIds.resize(keys->size());
   for (vector_size_t row = 0; row < keys->size(); ++row) {
     const auto [first, inserted] = distinctKeys.insert({keys.get(), row});
     if (inserted) {

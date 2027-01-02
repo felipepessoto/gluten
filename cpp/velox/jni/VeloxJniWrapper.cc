@@ -658,7 +658,8 @@ Java_org_apache_gluten_datasource_VeloxDataSourceJniWrapper_splitBlockByPartitio
     jlong batchHandle,
     jintArray partitionColIndices,
     jboolean hasBucket,
-    jboolean reservePartitionColumns) {
+    jboolean reservePartitionColumns,
+    jboolean preservePartitionRuns) {
   JNI_METHOD_START
 
   GLUTEN_CHECK(!hasBucket, "Bucketing not supported by splitBlockByPartitionAndBucket");
@@ -698,11 +699,9 @@ Java_org_apache_gluten_datasource_VeloxDataSourceJniWrapper_splitBlockByPartitio
   auto numPartitions = computePartitionIds(partitionKeys, partitionIds);
   GLUTEN_CHECK(partitionIds.size() == numRows, "Mismatched number of partition ids");
 
-  // The sort can interleave signed zeros or NaN payloads because they tie in SQL ordering.
-  // Spark starts a new file on every change of UnsafeRow bytes, even on returning to an earlier key.
-  const auto& types = partitionKeys->rowType()->children();
-  if (numPartitions > 1 && numPartitions < numRows &&
-      std::any_of(types.begin(), types.end(), [](const auto& type) { return type == REAL() || type == DOUBLE(); })) {
+  // For presorted floating-point keys Spark starts a new file on each change of UnsafeRow
+  // bytes, even when a key returns. Otherwise keep one stripe per distinct tuple in this batch.
+  if (preservePartitionRuns && numPartitions > 1 && numPartitions < numRows) {
     auto previous = partitionIds[0];
     numPartitions = 1;
     for (auto row = 1; row < numRows; ++row) {

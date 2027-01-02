@@ -400,6 +400,12 @@ The Read column applies to Spark 3.4 to 4.1. On all of them, Gluten's tests read
 | VARIANT | Fallback | Fallback | | Spark 4.x. Shredded variant reads fall back too. Both statuses are from code. |
 | Collated STRING | Fallback | | | Spark 4.x. Scans that read the column fall back (from code). |
 
+For `FLOAT` and `DOUBLE` partition keys, SQL sorting treats both signs of zero as equal and all
+NaNs as equal. When the writer adds a sort, Velox groups rows within each batch by the full
+partition key, comparing floating-point values by their bits. This avoids creating a file every
+time the sort switches between tied values. File boundaries can differ from vanilla Delta.
+If the input already has the required ordering, Velox preserves consecutive runs instead.
+
 A plan node falls back when its output contains a type Velox does not support, such as VARIANT. With the default `spark.gluten.sql.columnar.backend.velox.parquetUseColumnNames=true`, a scan that does not select such a column can still offload. From code. Delta Lake does not allow interval columns.
 
 ## Format

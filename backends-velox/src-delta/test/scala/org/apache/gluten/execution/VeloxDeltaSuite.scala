@@ -38,32 +38,49 @@ import java.net.URI
 import scala.collection.JavaConverters._
 
 class VeloxDeltaSuite extends DeltaSuite {
+  private def orderedFloatingKeys(keyType: String, keys: Seq[String]): DataFrame = {
+    // Construct the NaNs on the executor: Java serialization canonicalizes their payloads.
+    val input = spark.sparkContext.parallelize(0 until 15, 1).map {
+      id =>
+        val part: java.lang.Double = id match {
+          case 0 | 1 => null
+          case 2 => Double.NegativeInfinity
+          case 3 | 4 | 5 => -1.25
+          case 6 | 8 => -0.0
+          case 7 => 0.0
+          case 9 => 1.5
+          case 10 => Double.PositiveInfinity
+          case 13 => java.lang.Double.longBitsToDouble(0x7ffc000000000000L)
+          case _ => Double.NaN
+        }
+        Row(id.toLong, part, if (id == 5) 1 else 0)
+    }
+    val schema = new StructType()
+      .add("id", LongType).add("value", DoubleType).add("region", IntegerType)
+    // The caller's ordering deliberately interleaves signed zeros and distinct NaN payloads.
+    spark.createDataFrame(input, schema)
+      .selectExpr((Seq("id", s"CAST(value AS $keyType) AS part") ++ keys.tail): _*)
+      .sortWithinPartitions("part", (keys.tail :+ "id"): _*)
+  }
+
+  private def unorderedFloatingKeys(keyType: String, keys: Seq[String]): DataFrame = {
+    // Within each region all negative zeros precede positive zeros. The writer's native sort
+    // can interleave them, but must not turn each switch into another tiny file.
+    val part = "CASE WHEN id % 2 = 1 THEN 1D WHEN id % 5 = 0 THEN -1D ELSE (id - 200) * 0D END"
+    spark.range(0, 400, 1, 1)
+      .selectExpr("id", s"CAST($part AS $keyType) AS part", "int(id % 3) AS region")
+      .select("id", keys: _*)
+  }
+
   for (
     (keyType, keys) <- Seq("DOUBLE" -> Seq("part"), "FLOAT" -> Seq("part", "region"));
-    materialize <- Seq(false, true)
+    materialize <- Seq(false, true);
+    presorted <- Seq(false, true)
   ) {
     testWithMinSparkVersion(
-      s"native Delta $keyType partition writes match vanilla: materialize=$materialize",
+      s"native Delta $keyType partition writes match vanilla: " +
+        s"materialize=$materialize, presorted=$presorted",
       if (materialize) "4.0" else "3.5") {
-      // Construct the NaNs on the executor: Java serialization canonicalizes their payloads.
-      val input = spark.sparkContext.parallelize(0 until 15, 1).map {
-        id =>
-          val part: java.lang.Double = id match {
-            case 0 | 1 => null
-            case 2 => Double.NegativeInfinity
-            case 3 | 4 | 5 => -1.25
-            case 6 | 8 => -0.0
-            case 7 => 0.0
-            case 9 => 1.5
-            case 10 => Double.PositiveInfinity
-            case 13 => java.lang.Double.longBitsToDouble(0x7ffc000000000000L)
-            case _ => Double.NaN
-          }
-          Row(id.toLong, part, if (id == 5) 1 else 0)
-      }
-      val schema = new StructType()
-        .add("id", LongType).add("value", DoubleType).add("region", IntegerType)
-
       // String comparison distinguishes the signs of zero and matches AddFile.partitionValues.
       def partition(row: Row): Map[String, String] =
         keys.map(key => key -> Option(row.getAs[Any](key)).map(_.toString).orNull).toMap
@@ -72,10 +89,12 @@ class VeloxDeltaSuite extends DeltaSuite {
         withSQLConf(
           GlutenConfig.GLUTEN_ENABLED.key -> native.toString,
           VeloxDeltaConfig.ENABLE_NATIVE_WRITE.key -> native.toString) {
-          // Break SQL ordering ties deterministically so both writers see the same runs.
-          val writer = spark.createDataFrame(input, schema)
-            .selectExpr((Seq("id", s"CAST(value AS $keyType) AS part") ++ keys.tail): _*)
-            .sortWithinPartitions("part", (keys.tail :+ "id"): _*)
+          val data = if (presorted) {
+            orderedFloatingKeys(keyType, keys)
+          } else {
+            unorderedFloatingKeys(keyType, keys)
+          }
+          val writer = data
             .writeTo(table)
             .partitionedBy(col("part"), keys.tail.map(col): _*)
             .using("delta")
@@ -138,8 +157,10 @@ class VeloxDeltaSuite extends DeltaSuite {
           val actual = rows("native_partitions")
           withSQLConf(vanillaSparkConfs(): _*) {
             assert(actual == rows("vanilla_partitions"))
-            assert(groups("native_partitions", "parquet-cpp-velox") ==
-              groups("vanilla_partitions", "parquet-mr"))
+            val native = groups("native_partitions", "parquet-cpp-velox")
+            val vanilla = groups("vanilla_partitions", "parquet-mr")
+            assert(native.size == vanilla.size)
+            assert(native == vanilla)
           }
         }
       }

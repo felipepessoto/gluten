@@ -21,7 +21,6 @@ import org.apache.gluten.backendsapi.velox.VeloxBatchType
 import org.apache.gluten.columnarbatch.VeloxColumnarBatches
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution._
-import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.extension.columnar.transition.{Convention, Transitions}
 
 import org.apache.spark._
@@ -43,6 +42,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.FileFormatWriter._
+import org.apache.spark.sql.execution.datasources.velox.VeloxRowSplitter
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
@@ -260,7 +260,8 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
       // Spark's concurrent output writers read the partition values of every row, which a
       // BatchCarrierRow doesn't expose, so don't use them, and sort by partition as when
       // spark.sql.maxConcurrentOutputFileWriters is 0.
-      val planToExecute = if (isSortedAfterProject(requiredOrdering, actualOrdering, projectList)) {
+      val sortedAfterProject = isSortedAfterProject(requiredOrdering, actualOrdering, projectList)
+      val planToExecute = if (sortedAfterProject) {
         // The empty-to-null project is a bare transformer, which can't run outside a stage.
         if (projectList.nonEmpty) collapseStages(empty2NullPlan) else empty2NullPlan
       } else {
@@ -319,7 +320,8 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
             sparkAttemptNumber = taskContext.taskAttemptId().toInt & Integer.MAX_VALUE,
             committer,
             iterator = iter,
-            partitionColumnToDataType
+            partitionColumnToDataType,
+            presorted = sortedAfterProject
           )
         },
         rddWithNonEmptyPartitions.partitions.indices,
@@ -457,7 +459,8 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
       sparkAttemptNumber: Int,
       committer: FileCommitProtocol,
       iterator: Iterator[InternalRow],
-      partitionColumnToDataType: Map[String, DataType]): WriteTaskResult = {
+      partitionColumnToDataType: Map[String, DataType],
+      presorted: Boolean): WriteTaskResult = {
 
     val jobId = SparkHadoopWriterUtils.createJobID(jobTrackerID, sparkStageId)
     val taskId = new TaskID(jobId, TaskType.MAP, sparkPartitionId)
@@ -494,7 +497,11 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
       } else {
         // Columnar-based partition writer to divide the input batch by partition values
         // and bucket IDs in advance.
-        new GlutenDynamicPartitionDataSingleWriter(description, taskAttemptContext, committer)
+        new GlutenDynamicPartitionDataSingleWriter(
+          description,
+          taskAttemptContext,
+          committer,
+          presorted)
       }
 
     try {
@@ -557,6 +564,7 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
       description: WriteJobDescription,
       taskAttemptContext: TaskAttemptContext,
       committer: FileCommitProtocol,
+      presorted: Boolean,
       customMetrics: Map[String, SQLMetric] = Map.empty)
     extends BaseDynamicPartitionDataWriter(
       description,
@@ -566,6 +574,9 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
 
     private var currentPartitionValues: Option[UnsafeRow] = None
     private var currentBucketId: Option[Int] = None
+
+    private val rowSplitter =
+      VeloxRowSplitter.forPartitionedWrite(description.partitionColumns, presorted)
 
     private val partitionColIndice: Array[Int] =
       description.partitionColumns.flatMap {
@@ -669,7 +680,7 @@ object GlutenDeltaFileFormatWriter extends LoggingShims {
     private def writePartitionedBatch(terminalRow: TerminalRow): Unit = {
       val numRows = terminalRow.batch().numRows()
       if (numRows > 0) {
-        val blockStripes = GlutenFormatFactory.rowSplitter
+        val blockStripes = rowSplitter
           .splitBlockByPartitionAndBucket(
             terminalRow.batch(),
             partitionColIndice,

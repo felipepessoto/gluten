@@ -21,7 +21,6 @@ import org.apache.gluten.backendsapi.velox.VeloxBatchType
 import org.apache.gluten.columnarbatch.{ColumnarBatches, VeloxColumnarBatches}
 import org.apache.gluten.config.GlutenConfig
 import org.apache.gluten.execution._
-import org.apache.gluten.execution.datasource.GlutenFormatFactory
 import org.apache.gluten.extension.columnar.transition.{Convention, Transitions}
 
 import org.apache.spark._
@@ -44,6 +43,7 @@ import org.apache.spark.sql.execution._
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.datasources._
 import org.apache.spark.sql.execution.datasources.FileFormatWriter._
+import org.apache.spark.sql.execution.datasources.velox.VeloxRowSplitter
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.DataType
@@ -334,7 +334,8 @@ object GlutenDeltaFileFormatWriter extends Logging {
             committer,
             iterator = iter,
             concurrentOutputWriterSpec = concurrentOutputWriterSpec,
-            partitionColumnToDataType
+            partitionColumnToDataType,
+            presorted = sortedAfterProject
           )
         },
         rddWithNonEmptyPartitions.partitions.indices,
@@ -473,7 +474,8 @@ object GlutenDeltaFileFormatWriter extends Logging {
                            committer: FileCommitProtocol,
                            iterator: Iterator[InternalRow],
                            concurrentOutputWriterSpec: Option[ConcurrentOutputWriterSpec],
-                           partitionColumnToDataType: Map[String, DataType]): WriteTaskResult = {
+                           partitionColumnToDataType: Map[String, DataType],
+                           presorted: Boolean): WriteTaskResult = {
 
     val jobId = SparkHadoopWriterUtils.createJobID(jobTrackerID, sparkStageId)
     val taskId = new TaskID(jobId, TaskType.MAP, sparkPartitionId)
@@ -517,7 +519,8 @@ object GlutenDeltaFileFormatWriter extends Logging {
           case _ =>
             // Columnar-based partition writer to divide the input batch by partition values
             // and bucket IDs in advance.
-            new GlutenDynamicPartitionDataSingleWriter(description, taskAttemptContext, committer)
+            new GlutenDynamicPartitionDataSingleWriter(
+              description, taskAttemptContext, committer, presorted)
         }
       }
 
@@ -578,6 +581,7 @@ object GlutenDeltaFileFormatWriter extends Logging {
                                                           description: WriteJobDescription,
                                                           taskAttemptContext: TaskAttemptContext,
                                                           committer: FileCommitProtocol,
+                                                          presorted: Boolean,
                                                           customMetrics: Map[String, SQLMetric] = Map.empty)
     extends BaseDynamicPartitionDataWriter(
       description,
@@ -587,6 +591,9 @@ object GlutenDeltaFileFormatWriter extends Logging {
 
     private var currentPartitionValues: Option[UnsafeRow] = None
     private var currentBucketId: Option[Int] = None
+
+    private val rowSplitter =
+      VeloxRowSplitter.forPartitionedWrite(description.partitionColumns, presorted)
 
     private val partitionColIndice: Array[Int] =
       description.partitionColumns.flatMap {
@@ -708,7 +715,7 @@ object GlutenDeltaFileFormatWriter extends Logging {
     private def writePartitionedBatch(terminalRow: TerminalRow): Unit = {
       val numRows = terminalRow.batch().numRows()
       if (numRows > 0) {
-        val blockStripes = GlutenFormatFactory.rowSplitter
+        val blockStripes = rowSplitter
           .splitBlockByPartitionAndBucket(
             terminalRow.batch(), partitionColIndice, isBucketed, writePartitionColumns)
         val iter = blockStripes.iterator()

@@ -190,6 +190,42 @@ TEST_F(VeloxColumnarBatchTest, partitionIdsForLongStrings) {
   }
 }
 
+TEST_F(VeloxColumnarBatchTest, partitionIdsForSingleStringDictionary) {
+  const std::string prefix(64, 'x');
+  auto base = makeNullableFlatVector<std::string>({"", prefix + "a", std::nullopt, prefix + "a", prefix + "b"});
+  auto indices = makeIndices({0, 0, 1, 1, 2, 3, 4, 3, 0, 1});
+  auto nulls = makeNulls(10, [](auto row) { return row == 3; });
+  auto keys = makeRowVector({BaseVector::wrapInDictionary(nulls, indices, 10, base)});
+  raw_vector<uint64_t> ids(pool());
+
+  // Dictionary and base nulls share an ID, as do equal values in different slots.
+  ASSERT_EQ(computePartitionIds(keys, ids), 4);
+  EXPECT_EQ(
+      std::vector<uint64_t>(ids.data(), ids.data() + ids.size()),
+      (std::vector<uint64_t>{0, 0, 1, 2, 2, 1, 3, 1, 0, 1}));
+
+  // A null parent row is distinct from a row with a null string.
+  keys->setNull(0, true);
+  keys->setNull(9, true);
+  ASSERT_EQ(computePartitionIds(keys, ids), 5);
+  EXPECT_EQ(
+      std::vector<uint64_t>(ids.data(), ids.data() + ids.size()),
+      (std::vector<uint64_t>{0, 1, 2, 3, 3, 2, 4, 2, 1, 0}));
+}
+
+TEST_F(VeloxColumnarBatchTest, singleStringPartitionLimit) {
+  constexpr vector_size_t kLimit = 65'536;
+  auto key = makeFlatVector<std::string>(kLimit + 1, [](auto row) { return std::to_string(row % kLimit); });
+  auto keys = makeRowVector({key});
+  raw_vector<uint64_t> ids(pool());
+
+  ASSERT_EQ(computePartitionIds(keys, ids), kLimit);
+  EXPECT_EQ(ids[kLimit], 0);
+
+  key->setNull(kLimit, true);
+  VELOX_ASSERT_USER_THROW(computePartitionIds(keys, ids), "Exceeded limit of 65536 distinct partitions.");
+}
+
 TEST_F(VeloxColumnarBatchTest, partitionIdsForNullableDictionaryKeys) {
   auto base = makeNullableFlatVector<int64_t>({std::nullopt, 7});
   auto key = wrapInDictionary(makeIndices({0, 1, 0, 1, 0, 1}), 6, base);

@@ -57,5 +57,6 @@ public class VeloxDataSourceJniWrapper implements RuntimeAware {
       long blockAddress,
       int[] partitionColIndice,
       boolean hasBucket,
-      boolean reservePartitionColumns);
+      boolean reservePartitionColumns,
+      boolean preservePartitionRuns);
 }

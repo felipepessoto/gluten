@@ -28,6 +28,7 @@
 #include <jni/JniCommon.h>
 #include <velox/exec/OperatorUtils.h>
 
+#include <algorithm>
 #include <exception>
 #include "JniUdf.h"
 #include "compute/Runtime.h"
@@ -657,7 +658,8 @@ Java_org_apache_gluten_datasource_VeloxDataSourceJniWrapper_splitBlockByPartitio
     jlong batchHandle,
     jintArray partitionColIndices,
     jboolean hasBucket,
-    jboolean reservePartitionColumns) {
+    jboolean reservePartitionColumns,
+    jboolean preservePartitionRuns) {
   JNI_METHOD_START
 
   GLUTEN_CHECK(!hasBucket, "Bucketing not supported by splitBlockByPartitionAndBucket");
@@ -694,8 +696,23 @@ Java_org_apache_gluten_datasource_VeloxDataSourceJniWrapper_splitBlockByPartitio
 
   const auto partitionKeys = veloxBatch->select(pool.get(), partitionColIndicesVec)->getRowVector();
   raw_vector<uint64_t> partitionIds(pool.get());
-  const auto numPartitions = computePartitionIds(partitionKeys, partitionIds);
+  auto numPartitions = computePartitionIds(partitionKeys, partitionIds);
   GLUTEN_CHECK(partitionIds.size() == numRows, "Mismatched number of partition ids");
+
+  // For presorted floating-point keys Spark starts a new file on each change of UnsafeRow
+  // bytes, even when a key returns. Otherwise keep one stripe per distinct tuple in this batch.
+  if (preservePartitionRuns && numPartitions > 1 && numPartitions < numRows) {
+    auto previous = partitionIds[0];
+    numPartitions = 1;
+    for (auto row = 1; row < numRows; ++row) {
+      const auto current = partitionIds[row];
+      if (current != previous) {
+        ++numPartitions;
+        previous = current;
+      }
+      partitionIds[row] = numPartitions - 1;
+    }
+  }
 
   std::vector<vector_size_t> partitionSizes(numPartitions);
   std::vector<BufferPtr> partitionRows(numPartitions);
